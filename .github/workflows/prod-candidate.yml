@@ -1,0 +1,133 @@
+name: InkScroller PROD candidate
+
+on:
+  push:
+    branches:
+      - build/inkscroller-1.1.2-prod
+    paths:
+      - '.github/workflows/prod-candidate.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inkscroller-prod-candidate
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  BUILD_NAME: '1.1.2'
+  BUILD_NUMBER: '38'
+  API_BASE_URL: https://inkscroller-api.devdigi.dev
+  EXPECTED_CERT: 23641f9571d85e2e7521a88622335eb48753fa923ab98f9d80d5ba32f3e90fdd
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify source scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=baa6e304748c6a0dcbc9586d229eafa172a91334
+          test "$(git rev-parse HEAD^ 2>/dev/null || true)" = "$BASE" || {
+            echo 'Expected a single candidate-workflow commit on the audited base.'
+            exit 1
+          }
+          test "$(git diff --name-only "$BASE" HEAD)" = .github/workflows/prod-candidate.yml
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          cache: false
+      - name: Install pinned Flutter via FVM
+        run: |
+          dart pub global activate fvm
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+      - name: Quality gates
+        run: |
+          fvm install
+          fvm flutter pub get
+          fvm flutter analyze
+          fvm flutter test
+      - name: Prepare Firebase and signing; verify upload certificate
+        shell: bash
+        env:
+          FIREBASE_CONFIG: ${{ secrets.FIREBASE_DART_DEFINES_JSON }}
+          KS_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in FIREBASE_CONFIG KS_BASE64 KS_PASSWORD KEY_PASSWORD KS_ALIAS; do
+            test -n "${!name}" || { echo "Missing secret: $name"; exit 1; }
+          done
+          mkdir -p .dart-defines android/app
+          printf '%s' "$FIREBASE_CONFIG" > .dart-defines/firebase.json
+          python3 -c 'import json; json.load(open(".dart-defines/firebase.json"))'
+          printf '%s' "$KS_BASE64" | base64 --decode > android/app/release-keystore.jks
+          ACTUAL=$(keytool -exportcert -keystore android/app/release-keystore.jks -alias "$KS_ALIAS" -storepass:env KS_PASSWORD | sha256sum | cut -d' ' -f1)
+          test "$ACTUAL" = "$EXPECTED_CERT" || { echo 'UPLOAD_CERTIFICATE=FAIL'; exit 1; }
+          echo 'UPLOAD_CERTIFICATE=PASS'
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=app/release-keystore.jks\n' \
+            "$KS_PASSWORD" "$KEY_PASSWORD" "$KS_ALIAS" > android/key.properties
+      - name: Build PROD APK and AAB
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLAGS=(--release --flavor pro -t lib/main_pro.dart
+            "--build-name=$BUILD_NAME" "--build-number=$BUILD_NUMBER"
+            "--dart-define=API_BASE_URL=$API_BASE_URL"
+            --dart-define-from-file=.dart-defines/firebase.json)
+          fvm flutter build apk "${FLAGS[@]}"
+          fvm flutter build appbundle "${FLAGS[@]}"
+      - name: Audit signed artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          APK=build/app/outputs/flutter-apk/app-pro-release.apk
+          AAB=build/app/outputs/bundle/proRelease/app-pro-release.aab
+          test -s "$APK"
+          test -s "$AAB"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK missing}}"
+          APKSIGNER=$(find "$SDK/build-tools" -type f -name apksigner | sort -V | tail -1)
+          AAPT=$(find "$SDK/build-tools" -type f -name aapt | sort -V | tail -1)
+          test -x "$APKSIGNER"
+          test -x "$AAPT"
+          APK_CERT=$("$APKSIGNER" verify --print-certs "$APK" | awk '/certificate SHA-256 digest:/ {print tolower($NF)}' | sort -u)
+          test "$APK_CERT" = "$EXPECTED_CERT"
+          AAB_CERT=$(keytool -printcert -jarfile "$AAB" | awk '/SHA256:/{gsub(":", "", $2); print tolower($2)}' | sort -u)
+          test "$AAB_CERT" = "$EXPECTED_CERT"
+          jarsigner -verify "$AAB" | tee "$RUNNER_TEMP/aab-jarsigner.txt"
+          grep -q '^jar verified\.' "$RUNNER_TEMP/aab-jarsigner.txt"
+          BADGING=$("$AAPT" dump badging "$APK" | sed -n '/^package:/p')
+          printf '%s\n' "$BADGING"
+          [[ "$BADGING" == *"name='dev.devdigi.inkscroller'"* ]]
+          [[ "$BADGING" == *"versionCode='$BUILD_NUMBER'"* ]]
+          [[ "$BADGING" == *"versionName='$BUILD_NAME'"* ]]
+          mkdir -p candidate
+          cp "$APK" "candidate/InkScroller-$BUILD_NAME-$BUILD_NUMBER-prod.apk"
+          cp "$AAB" "candidate/InkScroller-$BUILD_NAME-$BUILD_NUMBER-prod.aab"
+          (cd candidate && sha256sum *.apk *.aab > SHA256SUMS.txt)
+          echo 'SIGNED_ARTIFACT_AUDIT=PASS'
+      - name: Remove signing inputs
+        if: always()
+        run: rm -f android/key.properties android/app/release-keystore.jks .dart-defines/firebase.json
+      - name: Retain candidate artifacts (no publication)
+        uses: actions/upload-artifact@v6
+        with:
+          name: inkscroller-prod-candidate-${{ env.BUILD_NAME }}-${{ env.BUILD_NUMBER }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 1
