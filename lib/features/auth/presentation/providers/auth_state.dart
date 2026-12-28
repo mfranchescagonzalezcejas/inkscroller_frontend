@@ -1,4 +1,5 @@
 import '../../domain/entities/app_user.dart';
+import '../../../profile/domain/entities/user_profile.dart';
 
 /// Represents all possible states of the authentication flow.
 ///
@@ -10,6 +11,9 @@ class AuthState {
   /// The currently authenticated user, or null when signed out.
   final AppUser? user;
 
+  /// Monotonic identity for the active authenticated session.
+  final int sessionGeneration;
+
   /// A human-readable error message from the most recent failed operation,
   /// or null when there is no error.
   final String? error;
@@ -17,6 +21,16 @@ class AuthState {
   /// True when Firebase account creation succeeded but backend profile
   /// metadata still needs to be completed.
   final bool profileCompletionPending;
+
+  /// Authoritative values retained while completing the missing profile fields.
+  final String? profileCompletionUsername;
+  final DateTime? profileCompletionBirthDate;
+
+  /// Last authoritative profile response for the active session.
+  final UserProfile? authoritativeProfile;
+
+  /// A post-persistence profile reload error, distinct from incomplete data.
+  final String? profileRefreshError;
 
   /// True while the initial Firebase account creation plus backend profile
   /// metadata submission orchestration is in-flight.
@@ -38,14 +52,20 @@ class AuthState {
   /// can request their first verification email.
   bool get canResendVerification {
     if (lastVerificationSentAt == null) return true;
-    return DateTime.now().millisecondsSinceEpoch - lastVerificationSentAt! >= 60000;
+    return DateTime.now().millisecondsSinceEpoch - lastVerificationSentAt! >=
+        60000;
   }
 
   const AuthState({
     this.isLoading = false,
     this.user,
+    this.sessionGeneration = 0,
     this.error,
     this.profileCompletionPending = false,
+    this.profileCompletionUsername,
+    this.profileCompletionBirthDate,
+    this.authoritativeProfile,
+    this.profileRefreshError,
     this.registrationInProgress = false,
     this.emailVerificationSent = false,
     this.passwordResetSent = false,
@@ -57,20 +77,29 @@ class AuthState {
 
   /// Convenience getter — true when the user is signed in but their email
   /// has not been verified.
-  bool get needsEmailVerification =>
-      user != null && !user!.isEmailVerified;
+  bool get needsEmailVerification => user != null && !user!.isEmailVerified;
 
   /// Returns a copy of this state with the provided fields overwritten.
   AuthState copyWith({
     bool? isLoading,
     AppUser? user,
+    int? sessionGeneration,
     String? error,
     bool? profileCompletionPending,
+    String? profileCompletionUsername,
+    DateTime? profileCompletionBirthDate,
+    bool replaceProfileCompletionData = false,
+    UserProfile? authoritativeProfile,
+    bool replaceAuthoritativeProfile = false,
+    bool clearAuthoritativeProfile = false,
+    String? profileRefreshError,
+    bool clearProfileRefreshError = false,
     bool? registrationInProgress,
     bool? emailVerificationSent,
     bool? passwordResetSent,
     int? lastVerificationSentAt,
     bool clearUser = false,
+    bool clearProfileCompletionData = false,
     bool clearError = false,
     bool clearLastVerificationSentAt = false,
     bool clearPasswordResetSent = false,
@@ -78,22 +107,39 @@ class AuthState {
     return AuthState(
       isLoading: isLoading ?? this.isLoading,
       user: clearUser ? null : user ?? this.user,
+      sessionGeneration: sessionGeneration ?? this.sessionGeneration,
       error: clearError ? null : error ?? this.error,
       profileCompletionPending:
           profileCompletionPending ??
-              (!clearUser && this.profileCompletionPending),
+          (!clearUser && this.profileCompletionPending),
+      profileCompletionUsername: clearProfileCompletionData || clearUser
+          ? null
+          : replaceProfileCompletionData
+          ? profileCompletionUsername
+          : profileCompletionUsername ?? this.profileCompletionUsername,
+      profileCompletionBirthDate: clearProfileCompletionData || clearUser
+          ? null
+          : replaceProfileCompletionData
+          ? profileCompletionBirthDate
+          : profileCompletionBirthDate ?? this.profileCompletionBirthDate,
+      authoritativeProfile: clearUser || clearAuthoritativeProfile
+          ? null
+          : replaceAuthoritativeProfile
+          ? authoritativeProfile
+          : authoritativeProfile ?? this.authoritativeProfile,
+      profileRefreshError: clearUser || clearProfileRefreshError
+          ? null
+          : profileRefreshError ?? this.profileRefreshError,
       registrationInProgress:
-          registrationInProgress ??
-              (!clearUser && this.registrationInProgress),
+          registrationInProgress ?? (!clearUser && this.registrationInProgress),
       emailVerificationSent:
-          emailVerificationSent ??
-              (!clearUser && this.emailVerificationSent),
+          emailVerificationSent ?? (!clearUser && this.emailVerificationSent),
       passwordResetSent:
-          passwordResetSent ?? (!clearPasswordResetSent && this.passwordResetSent),
-      lastVerificationSentAt:
-          clearLastVerificationSentAt
-              ? null
-              : lastVerificationSentAt ?? this.lastVerificationSentAt,
+          passwordResetSent ??
+          (!clearPasswordResetSent && this.passwordResetSent),
+      lastVerificationSentAt: clearLastVerificationSentAt
+          ? null
+          : lastVerificationSentAt ?? this.lastVerificationSentAt,
     );
   }
 }

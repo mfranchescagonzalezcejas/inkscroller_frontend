@@ -5,8 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../../../../core/config/app_version_provider.dart';
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/constants/layout.dart';
-import '../../../../core/design/design_tokens.dart'
-    show AppTypography;
+import '../../../../core/design/design_tokens.dart' show AppTypography;
 import '../../../../core/feedback/app_feedback.dart';
 import '../../../../core/l10n/l10n.dart';
 import '../../../../core/l10n/app_locale_provider.dart';
@@ -37,6 +36,7 @@ class ProfilePage extends ConsumerStatefulWidget {
 class _ProfilePageState extends ConsumerState<ProfilePage> {
   bool _profileRequested = false;
   bool _preferencesRequested = false;
+  int? _profileRequestedSessionGeneration;
   ReaderMode? _selectedReaderMode;
   String? _selectedReadingLanguage;
   List<MangaDemographic>? _selectedDemographics;
@@ -82,6 +82,11 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
         authState.user != null && authState.needsEmailVerification == false;
     final shouldLoadPreferences =
         !preferencesState.isLoading && preferencesState.preferences == null;
+
+    if (_profileRequestedSessionGeneration != authState.sessionGeneration) {
+      _profileRequestedSessionGeneration = authState.sessionGeneration;
+      _profileRequested = false;
+    }
 
     if (shouldLoadProfile && !_profileRequested) {
       _profileRequested = true;
@@ -310,7 +315,8 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
         if (profileState.error != null) ...<Widget>[
           const SizedBox(height: 12),
           _ErrorBanner(
-            onRetry: () => ref.read(userProfileProvider.notifier).loadProfile(),
+            onRetry: () =>
+                ref.read(authProvider.notifier).retryProfileCompletionCheck(),
           ),
         ],
 
@@ -661,7 +667,9 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
               ),
               focusedBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(AppLayout.buttonRadius),
-                borderSide: BorderSide(color: Theme.of(context).colorScheme.primary),
+                borderSide: BorderSide(
+                  color: Theme.of(context).colorScheme.primary,
+                ),
               ),
             ),
             validator: (value) {
@@ -696,7 +704,9 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
                 Navigator.of(ctx).pop(true);
               }
             },
-            style: FilledButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.primary),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.primary,
+            ),
             child: Text(context.l10n.authChangeUsernameSave),
           ),
         ],
@@ -1178,7 +1188,10 @@ class _ErrorBanner extends StatelessWidget {
             onPressed: onRetry,
             child: Text(
               context.l10n.retryAction,
-              style: TextStyle(color: Theme.of(context).colorScheme.primary, fontSize: 12),
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.primary,
+                fontSize: 12,
+              ),
             ),
           ),
         ],

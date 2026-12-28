@@ -89,6 +89,8 @@ FutureOr<void> _ignoreProfileMetadataFailure({
 /// [signIn] and [signOut]; the notifier handles loading/error state transitions
 /// and updates are pushed via [state =].
 class AuthNotifier extends StateNotifier<AuthState> {
+  static int _sessionGenerationSerial = 0;
+
   final SignIn _signIn;
   final SignUp _signUp;
   final SignOut _signOut;
@@ -103,7 +105,9 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
   StreamSubscription<AppUser?>? _authSubscription;
   String? _profileCompletionCheckUserId;
+  int? _profileCompletionCheckSessionGeneration;
   Future<void>? _profileCompletionCheck;
+  int? _profileCompletionSubmissionSessionGeneration;
   bool _disposed = false;
 
   AuthNotifier({
@@ -130,21 +134,39 @@ class AuthNotifier extends StateNotifier<AuthState> {
        _updateUserProfile = updateUserProfile,
        _profileMetadataFailureReporter = profileMetadataFailureReporter,
        _authRepository = authRepository,
-       super(const AuthState()) {
+       super(AuthState(sessionGeneration: _nextSessionGeneration())) {
     _listenToAuthState();
   }
+
+  static int _nextSessionGeneration() => ++_sessionGenerationSerial;
+
+  bool _isCurrentSession(int generation, String userId) =>
+      !_disposed &&
+      state.sessionGeneration == generation &&
+      state.user?.uid == userId;
 
   // --- Auth state listener ---------------------------------------------------
 
   void _listenToAuthState() {
     _authSubscription = _getAuthState().listen(
       (user) {
+        final accountChanged = state.user?.uid != user?.uid;
+        final sessionGeneration = accountChanged
+            ? _nextSessionGeneration()
+            : state.sessionGeneration;
         if (kDebugMode) {
-          debugPrint('[AUTH] authStateChange → ${user != null ? "user=${user.uid} verified=${user.isEmailVerified}" : "null"}');
+          debugPrint(
+            '[AUTH] authStateChange → ${user != null ? "user=${user.uid} verified=${user.isEmailVerified}" : "null"}',
+          );
         }
         state = state.copyWith(
           user: user,
           clearUser: user == null,
+          sessionGeneration: sessionGeneration,
+          profileCompletionPending: accountChanged ? false : null,
+          clearProfileCompletionData: accountChanged,
+          clearAuthoritativeProfile: accountChanged,
+          clearProfileRefreshError: accountChanged,
           clearError: true,
           isLoading: state.registrationInProgress && state.isLoading,
           // Preserve verification/reset sent flags across auth state changes so
@@ -152,7 +174,15 @@ class AuthNotifier extends StateNotifier<AuthState> {
           emailVerificationSent: state.emailVerificationSent,
           passwordResetSent: state.passwordResetSent,
         );
-        _checkProfileCompletionIfNeeded(user);
+        triggerRouterRefresh(
+          profileCompletionPending: state.profileCompletionPending,
+          profileCompletionUserId: state.user?.uid,
+          sessionGeneration: state.sessionGeneration,
+        );
+        _checkProfileCompletionIfNeeded(
+          user,
+          sessionGeneration: state.sessionGeneration,
+        );
       },
       // P0-F7: If the auth stream itself errors (e.g. token revoked, network
       // failure during session refresh), treat it as a sign-out rather than
@@ -160,33 +190,54 @@ class AuthNotifier extends StateNotifier<AuthState> {
       // so the UI can show a non-blocking message, but public routes remain
       // accessible because the user field is cleared (guest mode).
       onError: (Object error) {
+        final sessionGeneration = _nextSessionGeneration();
         state = state.copyWith(
           clearUser: true,
+          sessionGeneration: sessionGeneration,
           isLoading: false,
+          profileCompletionPending: false,
+          clearProfileCompletionData: true,
+          clearAuthoritativeProfile: true,
+          clearProfileRefreshError: true,
           error: authSessionVerificationErrorKey,
+        );
+        triggerRouterRefresh(
+          profileCompletionPending: false,
+          sessionGeneration: sessionGeneration,
         );
       },
     );
   }
 
-  void _checkProfileCompletionIfNeeded(AppUser? user) {
+  void _checkProfileCompletionIfNeeded(
+    AppUser? user, {
+    required int sessionGeneration,
+  }) {
     if (user == null || state.registrationInProgress) {
-      if (kDebugMode) debugPrint('[AUTH] checkProfileCompletion skipped: user=null or regInProgress');
+      if (kDebugMode) {
+        debugPrint(
+          '[AUTH] checkProfileCompletion skipped: user=null or regInProgress',
+        );
+      }
       return;
     }
     if (!user.isEmailVerified) {
-      if (kDebugMode) debugPrint('[AUTH] checkProfileCompletion skipped: email not verified');
+      if (kDebugMode) {
+        debugPrint('[AUTH] checkProfileCompletion skipped: email not verified');
+      }
       return;
     }
 
     final userId = user.uid;
     if (_profileCompletionCheckUserId == userId &&
+        _profileCompletionCheckSessionGeneration == sessionGeneration &&
         _profileCompletionCheck != null) {
       return;
     }
 
-    final check = _checkProfileCompletion(userId);
+    final check = _checkProfileCompletion(userId, sessionGeneration);
     _profileCompletionCheckUserId = userId;
+    _profileCompletionCheckSessionGeneration = sessionGeneration;
     _profileCompletionCheck = check;
     unawaited(
       check.whenComplete(() {
@@ -197,11 +248,16 @@ class AuthNotifier extends StateNotifier<AuthState> {
     );
   }
 
-  Future<void> _checkProfileCompletion(String userId) async {
+  Future<void> _checkProfileCompletion(
+    String userId,
+    int sessionGeneration,
+  ) async {
     final result = await _getUserProfile();
 
-    if (_disposed) return;
-    if (state.user?.uid != userId || state.registrationInProgress) return;
+    if (!_isCurrentSession(sessionGeneration, userId) ||
+        state.registrationInProgress) {
+      return;
+    }
 
     result.fold(
       (failure) {
@@ -231,15 +287,65 @@ class AuthNotifier extends StateNotifier<AuthState> {
           error: failure.message,
           profileCompletionPending: isProfileMissing ? true : null,
         );
+        triggerRouterRefresh(
+          profileCompletionPending: state.profileCompletionPending,
+          profileCompletionUserId: state.profileCompletionPending
+              ? userId
+              : null,
+          sessionGeneration: sessionGeneration,
+        );
       },
       (profile) {
         final hasRequiredMetadata = _hasRequiredProfileMetadata(profile);
         state = state.copyWith(
           profileCompletionPending: !hasRequiredMetadata,
-          clearError: hasRequiredMetadata,
+          profileCompletionUsername: profile.username,
+          profileCompletionBirthDate: profile.birthDate,
+          replaceProfileCompletionData: true,
+          authoritativeProfile: profile,
+          replaceAuthoritativeProfile: true,
+          clearProfileRefreshError: true,
+          clearError: true,
+        );
+        triggerRouterRefresh(
+          profileCompletionPending: state.profileCompletionPending,
+          profileCompletionUserId: state.profileCompletionPending
+              ? userId
+              : null,
+          sessionGeneration: sessionGeneration,
         );
       },
     );
+  }
+
+  /// Retries authoritative profile retrieval for the current verified user.
+  Future<void> retryProfileCompletionCheck() async {
+    final user = state.user;
+    if (user == null || !user.isEmailVerified || state.registrationInProgress) {
+      return;
+    }
+
+    final sessionGeneration = state.sessionGeneration;
+    final currentCheck = _profileCompletionCheck;
+    if (_profileCompletionCheckUserId == user.uid &&
+        _profileCompletionCheckSessionGeneration == sessionGeneration &&
+        currentCheck != null) {
+      await currentCheck;
+      if (!_isCurrentSession(sessionGeneration, user.uid)) return;
+      if (state.error == null && state.profileRefreshError == null) return;
+    }
+
+    final check = _checkProfileCompletion(user.uid, sessionGeneration);
+    _profileCompletionCheckUserId = user.uid;
+    _profileCompletionCheckSessionGeneration = sessionGeneration;
+    _profileCompletionCheck = check;
+    try {
+      await check;
+    } finally {
+      if (identical(_profileCompletionCheck, check)) {
+        _profileCompletionCheck = null;
+      }
+    }
   }
 
   bool _hasRequiredProfileMetadata(UserProfile profile) {
@@ -267,30 +373,62 @@ class AuthNotifier extends StateNotifier<AuthState> {
   /// unverified users to the verification page.
   Future<void> signIn({required String email, required String password}) async {
     if (kDebugMode) {
-      debugPrint('[AUTH] signIn: attempting login for ${_sanitizeEmailForLog(email)}');
+      debugPrint(
+        '[AUTH] signIn: attempting login for ${_sanitizeEmailForLog(email)}',
+      );
     }
+    final sessionGeneration = _nextSessionGeneration();
     state = state.copyWith(
+      sessionGeneration: sessionGeneration,
       isLoading: true,
       clearError: true,
       profileCompletionPending: false,
+      clearProfileCompletionData: true,
+      clearAuthoritativeProfile: true,
+      clearProfileRefreshError: true,
       registrationInProgress: false,
+    );
+    triggerRouterRefresh(
+      profileCompletionPending: false,
+      sessionGeneration: sessionGeneration,
     );
 
     final result = await _signIn(email: email, password: password);
 
+    if (_disposed || state.sessionGeneration != sessionGeneration) return;
+
     result.fold(
       (failure) {
         if (kDebugMode) debugPrint('[AUTH] signIn FAILED: ${failure.message}');
-        state = state.copyWith(isLoading: false, error: failure.message);
+        state = state.copyWith(
+          isLoading: false,
+          error: failure.message,
+          profileCompletionPending: false,
+          clearProfileCompletionData: true,
+          clearAuthoritativeProfile: true,
+          clearProfileRefreshError: true,
+        );
+        triggerRouterRefresh(
+          profileCompletionPending: false,
+          sessionGeneration: sessionGeneration,
+        );
       },
       (user) {
         state = state.copyWith(
           user: user,
+          sessionGeneration: sessionGeneration,
           isLoading: false,
           clearError: true,
           profileCompletionPending: false,
         );
-        _checkProfileCompletionIfNeeded(user);
+        triggerRouterRefresh(
+          profileCompletionPending: false,
+          sessionGeneration: sessionGeneration,
+        );
+        _checkProfileCompletionIfNeeded(
+          user,
+          sessionGeneration: sessionGeneration,
+        );
       },
     );
   }
@@ -302,14 +440,27 @@ class AuthNotifier extends StateNotifier<AuthState> {
     required String username,
     required DateTime birthDate,
   }) async {
+    final sessionGeneration = _nextSessionGeneration();
     state = state.copyWith(
+      sessionGeneration: sessionGeneration,
       isLoading: true,
       clearError: true,
       profileCompletionPending: false,
+      clearProfileCompletionData: true,
+      clearAuthoritativeProfile: true,
+      clearProfileRefreshError: true,
       registrationInProgress: true,
     );
+    triggerRouterRefresh(
+      profileCompletionPending: false,
+      sessionGeneration: sessionGeneration,
+    );
 
-    if (kDebugMode) debugPrint('[AUTH] signUp: calling _signUp for ${_sanitizeEmailForLog(email)}');
+    if (kDebugMode) {
+      debugPrint(
+        '[AUTH] signUp: calling _signUp for ${_sanitizeEmailForLog(email)}',
+      );
+    }
     final result = await _signUp(email: email, password: password);
 
     await result.fold(
@@ -322,7 +473,11 @@ class AuthNotifier extends StateNotifier<AuthState> {
         );
       },
       (_) async {
-        if (kDebugMode) debugPrint('[AUTH] signUp: Firebase account created, updating profile');
+        if (kDebugMode) {
+          debugPrint(
+            '[AUTH] signUp: Firebase account created, updating profile',
+          );
+        }
         final profileResult = await _updateUserProfile(
           username: username,
           birthDate: birthDate,
@@ -330,7 +485,9 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
         if (kDebugMode) debugPrint('[AUTH] signUp: sending verification email');
         final verificationResult = await _sendEmailVerification();
-        if (kDebugMode) debugPrint('[AUTH] signUp: verification email result received');
+        if (kDebugMode) {
+          debugPrint('[AUTH] signUp: verification email result received');
+        }
 
         final now = DateTime.now().millisecondsSinceEpoch;
         final profileError = await profileResult.fold(
@@ -345,10 +502,12 @@ class AuthNotifier extends StateNotifier<AuthState> {
             // Best-effort Firebase Auth displayName sync — only when
             // backend profile metadata persisted successfully.
             unawaited(
-              _authRepository
-                  ?.updateDisplayName(username)
-                  .catchError((Object e) {
-                if (kDebugMode) debugPrint('[AUTH] updateDisplayName FAILED: $e');
+              _authRepository?.updateDisplayName(username).catchError((
+                Object e,
+              ) {
+                if (kDebugMode) {
+                  debugPrint('[AUTH] updateDisplayName FAILED: $e');
+                }
                 return const Right<Failure, void>(null);
               }),
             );
@@ -356,13 +515,14 @@ class AuthNotifier extends StateNotifier<AuthState> {
           },
         );
 
-        final verificationSent = verificationResult.fold(
-          (failure) {
-            if (kDebugMode) debugPrint('[AUTH] signUp sendVerification FAILED: ${failure.message}');
-            return false;
-          },
-          (_) => true,
-        );
+        final verificationSent = verificationResult.fold((failure) {
+          if (kDebugMode) {
+            debugPrint(
+              '[AUTH] signUp sendVerification FAILED: ${failure.message}',
+            );
+          }
+          return false;
+        }, (_) => true);
 
         final verificationError = verificationResult.fold<String?>(
           (f) => f.message,
@@ -389,68 +549,162 @@ class AuthNotifier extends StateNotifier<AuthState> {
     required String username,
     required DateTime birthDate,
   }) async {
+    final user = state.user;
+    if (user == null ||
+        !user.isEmailVerified ||
+        !state.profileCompletionPending) {
+      return;
+    }
+
+    final userId = user.uid;
+    final sessionGeneration = state.sessionGeneration;
+    if (_profileCompletionSubmissionSessionGeneration == sessionGeneration) {
+      return;
+    }
+    _profileCompletionSubmissionSessionGeneration = sessionGeneration;
     state = state.copyWith(isLoading: true, clearError: true);
 
-    final profileResult = await _updateUserProfile(
-      username: username,
-      birthDate: birthDate,
-    );
+    try {
+      final profileResult = await _updateUserProfile(
+        username: username,
+        birthDate: birthDate,
+      );
 
-    profileResult.fold(
-      (failure) {
-        _reportProfileMetadataFailure(
-          flow: 'complete_profile',
-          reason: _completeProfileMetadataFailureReason,
-        );
-        state = state.copyWith(
-          isLoading: false,
-          error: failure.message,
-          profileCompletionPending: true,
-          registrationInProgress: false,
-        );
-      },
-      (_) {
-        // Best-effort Firebase Auth displayName sync — only when
-        // backend profile metadata persisted successfully.
-        unawaited(
-          _authRepository
-              ?.updateDisplayName(username)
-              .catchError((Object e) {
-            if (kDebugMode) debugPrint('[AUTH] updateDisplayName FAILED: $e');
-            return const Right<Failure, void>(null);
-          }),
-        );
-        state = state.copyWith(
-          isLoading: false,
-          clearError: true,
-          profileCompletionPending: false,
-          registrationInProgress: false,
-        );
-      },
-    );
+      if (!_isCurrentSession(sessionGeneration, userId)) return;
+
+      await profileResult.fold<Future<void>>(
+        (failure) async {
+          _reportProfileMetadataFailure(
+            flow: 'complete_profile',
+            reason: _completeProfileMetadataFailureReason,
+          );
+          state = state.copyWith(
+            isLoading: false,
+            error: failure.message,
+            profileCompletionPending: true,
+            registrationInProgress: false,
+          );
+          triggerRouterRefresh(
+            profileCompletionPending: true,
+            profileCompletionUserId: userId,
+            sessionGeneration: sessionGeneration,
+          );
+        },
+        (profile) async {
+          // Best-effort Firebase Auth displayName sync — only when
+          // backend profile metadata persisted successfully for this session.
+          if (_isCurrentSession(sessionGeneration, userId)) {
+            unawaited(
+              _authRepository?.updateDisplayName(username).catchError((
+                Object e,
+              ) {
+                if (kDebugMode) {
+                  debugPrint('[AUTH] updateDisplayName FAILED: $e');
+                }
+                return const Right<Failure, void>(null);
+              }),
+            );
+          }
+
+          // Keep the recovery route and loading state until the authoritative
+          // reload has completed; provider listeners receive this PATCH result
+          // before any route refresh can dispose the recovery page.
+          state = state.copyWith(
+            isLoading: true,
+            clearError: true,
+            profileCompletionPending: true,
+            profileCompletionUsername: profile.username,
+            profileCompletionBirthDate: profile.birthDate,
+            replaceProfileCompletionData: true,
+            authoritativeProfile: profile,
+            replaceAuthoritativeProfile: true,
+            clearProfileRefreshError: true,
+            registrationInProgress: false,
+          );
+
+          final reloadResult = await _getUserProfile();
+          if (!_isCurrentSession(sessionGeneration, userId)) return;
+
+          reloadResult.fold(
+            (failure) {
+              final isComplete = _hasRequiredProfileMetadata(profile);
+              state = state.copyWith(
+                isLoading: false,
+                clearError: true,
+                profileCompletionPending: !isComplete,
+                profileCompletionUsername: profile.username,
+                profileCompletionBirthDate: profile.birthDate,
+                replaceProfileCompletionData: true,
+                authoritativeProfile: profile,
+                replaceAuthoritativeProfile: true,
+                profileRefreshError: failure.message,
+              );
+            },
+            (refreshedProfile) {
+              final isComplete = _hasRequiredProfileMetadata(refreshedProfile);
+              state = state.copyWith(
+                isLoading: false,
+                clearError: true,
+                profileCompletionPending: !isComplete,
+                profileCompletionUsername: refreshedProfile.username,
+                profileCompletionBirthDate: refreshedProfile.birthDate,
+                replaceProfileCompletionData: true,
+                authoritativeProfile: refreshedProfile,
+                replaceAuthoritativeProfile: true,
+                clearProfileRefreshError: true,
+              );
+            },
+          );
+          triggerRouterRefresh(
+            profileCompletionPending: state.profileCompletionPending,
+            profileCompletionUserId: state.profileCompletionPending
+                ? userId
+                : null,
+            sessionGeneration: sessionGeneration,
+          );
+        },
+      );
+    } finally {
+      if (_profileCompletionSubmissionSessionGeneration == sessionGeneration) {
+        _profileCompletionSubmissionSessionGeneration = null;
+      }
+    }
   }
 
   /// Signs out the current user.
   Future<void> signOut() async {
     if (kDebugMode) debugPrint('[AUTH] signOut');
+    final sessionGeneration = state.sessionGeneration;
     state = state.copyWith(isLoading: true, clearError: true);
 
     final result = await _signOut();
+    if (_disposed || state.sessionGeneration != sessionGeneration) return;
 
     result.fold(
       (failure) {
         if (kDebugMode) debugPrint('[AUTH] signOut FAILED: ${failure.message}');
         state = state.copyWith(isLoading: false, error: failure.message);
       },
-      (_) => state = state.copyWith(
-        isLoading: false,
-        clearUser: true,
-        clearError: true,
-        profileCompletionPending: false,
-        registrationInProgress: false,
-        clearLastVerificationSentAt: true,
-        clearPasswordResetSent: true,
-      ),
+      (_) {
+        state = state.copyWith(
+          isLoading: false,
+          clearUser: true,
+          sessionGeneration: _nextSessionGeneration(),
+          clearError: true,
+          profileCompletionPending: false,
+          clearProfileCompletionData: true,
+          clearAuthoritativeProfile: true,
+          clearProfileRefreshError: true,
+          registrationInProgress: false,
+          clearLastVerificationSentAt: true,
+          clearPasswordResetSent: true,
+        );
+      },
+    );
+    triggerRouterRefresh(
+      profileCompletionPending: state.profileCompletionPending,
+      profileCompletionUserId: state.user?.uid,
+      sessionGeneration: state.sessionGeneration,
     );
   }
 
@@ -463,11 +717,10 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
     result.fold(
       (failure) {
-        if (kDebugMode) debugPrint('[AUTH] sendVerificationEmail FAILED: ${failure.message}');
-        state = state.copyWith(
-          isLoading: false,
-          error: failure.message,
-        );
+        if (kDebugMode) {
+          debugPrint('[AUTH] sendVerificationEmail FAILED: ${failure.message}');
+        }
+        state = state.copyWith(isLoading: false, error: failure.message);
       },
       (_) {
         if (kDebugMode) debugPrint('[AUTH] sendVerificationEmail SUCCESS');
@@ -489,7 +742,9 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
     result.fold(
       (failure) {
-        if (kDebugMode) debugPrint('[AUTH] resetPassword FAILED: ${failure.message}');
+        if (kDebugMode) {
+          debugPrint('[AUTH] resetPassword FAILED: ${failure.message}');
+        }
         state = state.copyWith(isLoading: false, error: failure.message);
       },
       (_) {
@@ -512,9 +767,11 @@ class AuthNotifier extends StateNotifier<AuthState> {
   ///
   /// Returns `true` when email is now verified.
   Future<bool> checkEmailVerification() async {
+    final sessionGeneration = state.sessionGeneration;
     state = state.copyWith(isLoading: true, clearError: true);
 
     final result = await _reloadUser();
+    if (_disposed || state.sessionGeneration != sessionGeneration) return false;
 
     return result.fold(
       (failure) {
@@ -522,14 +779,33 @@ class AuthNotifier extends StateNotifier<AuthState> {
         return false;
       },
       (user) {
+        final accountChanged = state.user?.uid != user.uid;
+        final nextSessionGeneration = accountChanged
+            ? _nextSessionGeneration()
+            : sessionGeneration;
         state = state.copyWith(
           user: user,
+          sessionGeneration: nextSessionGeneration,
           isLoading: false,
           clearError: true,
+          profileCompletionPending: accountChanged ? false : null,
+          clearProfileCompletionData: accountChanged,
+          clearAuthoritativeProfile: accountChanged,
+          clearProfileRefreshError: accountChanged,
+        );
+        triggerRouterRefresh(
+          profileCompletionPending: state.profileCompletionPending,
+          profileCompletionUserId: state.profileCompletionPending
+              ? user.uid
+              : null,
+          sessionGeneration: nextSessionGeneration,
         );
         if (user.isEmailVerified) {
           // Trigger profile completion check now that the user is verified.
-          _checkProfileCompletionIfNeeded(user);
+          _checkProfileCompletionIfNeeded(
+            user,
+            sessionGeneration: nextSessionGeneration,
+          );
         }
         return user.isEmailVerified;
       },

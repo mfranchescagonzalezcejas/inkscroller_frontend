@@ -205,6 +205,7 @@ void main() {
         ),
       );
       await Future<void>.delayed(Duration.zero);
+      profileNotifier.syncFromAuthState(container.read(authProvider));
       expect(container.read(authProvider).user?.isEmailVerified, isTrue);
       verifyNever(
         () => getMangaList(

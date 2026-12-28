@@ -1,8 +1,12 @@
 import 'dart:async';
 
 import 'package:dartz/dartz.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:inkscroller_flutter/core/error/failures.dart';
+import 'package:inkscroller_flutter/core/router/app_routes.dart';
+import 'package:inkscroller_flutter/core/router/app_router.dart';
+import 'package:inkscroller_flutter/core/router/redirect_notifier.dart';
 import 'package:inkscroller_flutter/features/auth/domain/entities/app_user.dart';
 import 'package:inkscroller_flutter/features/auth/domain/usecases/get_auth_state.dart';
 import 'package:inkscroller_flutter/features/auth/domain/usecases/reload_user.dart';
@@ -12,6 +16,7 @@ import 'package:inkscroller_flutter/features/auth/domain/usecases/sign_in.dart';
 import 'package:inkscroller_flutter/features/auth/domain/usecases/sign_out.dart';
 import 'package:inkscroller_flutter/features/auth/domain/usecases/sign_up.dart';
 import 'package:inkscroller_flutter/features/auth/presentation/providers/auth_notifier.dart';
+import 'package:inkscroller_flutter/features/auth/presentation/providers/auth_state.dart';
 import 'package:inkscroller_flutter/features/profile/domain/entities/user_profile.dart';
 import 'package:inkscroller_flutter/features/profile/domain/usecases/get_user_profile.dart';
 import 'package:inkscroller_flutter/features/profile/domain/usecases/update_user_profile.dart';
@@ -36,11 +41,25 @@ class _MockGetUserProfile extends Mock implements GetUserProfile {}
 
 class _MockUpdateUserProfile extends Mock implements UpdateUserProfile {}
 
-class _MockSendEmailVerification extends Mock implements SendEmailVerification {}
+class _MockSendEmailVerification extends Mock
+    implements SendEmailVerification {}
 
 class _MockSendPasswordReset extends Mock implements SendPasswordReset {}
 
 class _MockReloadUser extends Mock implements ReloadUser {}
+
+class _FakeRouterUser implements User {
+  _FakeRouterUser({required this.uid});
+
+  @override
+  final String uid;
+
+  @override
+  final bool emailVerified = true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -51,7 +70,6 @@ const _kUser = AppUser(
   email: 'alice@example.com',
   isEmailVerified: true,
 );
-
 
 /// Returns an [AuthNotifier] backed by the provided stubs, with a
 /// [GetAuthState] that emits a single empty stream by default so the
@@ -107,17 +125,17 @@ void main() {
     // Default: auth state stream never emits — keeps notifier initial state clean.
     when(() => mockGetAuthState()).thenAnswer((_) => const Stream.empty());
     // Default: sendEmailVerification returns success.
-    when(() => mockSendEmailVerification()).thenAnswer(
-      (_) async => const Right<Failure, void>(null),
-    );
+    when(
+      () => mockSendEmailVerification(),
+    ).thenAnswer((_) async => const Right<Failure, void>(null));
     // Default: reloadUser returns the default user (no status change).
-    when(() => mockReloadUser()).thenAnswer(
-      (_) async => const Right<Failure, AppUser>(_kUser),
-    );
+    when(
+      () => mockReloadUser(),
+    ).thenAnswer((_) async => const Right<Failure, AppUser>(_kUser));
     // Default: signOut returns success.
-    when(() => mockSignOut()).thenAnswer(
-      (_) async => const Right<Failure, void>(null),
-    );
+    when(
+      () => mockSignOut(),
+    ).thenAnswer((_) async => const Right<Failure, void>(null));
     // Default: profile check returns a complete profile (no pending completion).
     when(() => mockGetUserProfile()).thenAnswer(
       (_) async => Right<Failure, UserProfile>(
@@ -252,6 +270,761 @@ void main() {
       expect(notifier.state.isLoading, isFalse);
       expect(notifier.state.error, 'No internet');
     });
+  });
+
+  // ── authenticated profile completion detection ────────────────────────────
+
+  group('authenticated profile completion detection', () {
+    test(
+      'requires recovery for each authoritative missing-field combination',
+      () async {
+        final profiles = <UserProfile>[
+          UserProfile(
+            firebaseUid: _kUser.uid,
+            email: _kUser.email,
+            birthDate: DateTime(2000, 1, 2),
+            createdAt: DateTime(2024),
+          ),
+          UserProfile(
+            firebaseUid: _kUser.uid,
+            email: _kUser.email,
+            username: 'alice',
+            createdAt: DateTime(2024),
+          ),
+          UserProfile(
+            firebaseUid: _kUser.uid,
+            email: _kUser.email,
+            createdAt: DateTime(2024),
+          ),
+        ];
+
+        for (final profile in profiles) {
+          when(
+            () => mockSignIn(
+              email: any(named: 'email'),
+              password: any(named: 'password'),
+            ),
+          ).thenAnswer((_) async => const Right<Failure, AppUser>(_kUser));
+          when(
+            () => mockGetUserProfile(),
+          ).thenAnswer((_) async => Right<Failure, UserProfile>(profile));
+
+          final notifier = _makeNotifier(
+            signIn: mockSignIn,
+            signUp: mockSignUp,
+            signOut: mockSignOut,
+            getAuthState: mockGetAuthState,
+            sendEmailVerification: mockSendEmailVerification,
+            sendPasswordReset: mockSendPasswordReset,
+            reloadUser: mockReloadUser,
+            getUserProfile: mockGetUserProfile,
+            updateUserProfile: mockUpdateUserProfile,
+          );
+
+          await notifier.signIn(email: 'alice@example.com', password: 'pw');
+          await Future<void>.delayed(Duration.zero);
+
+          expect(notifier.state.profileCompletionPending, isTrue);
+          expect(notifier.state.profileCompletionUsername, profile.username);
+          expect(notifier.state.profileCompletionBirthDate, profile.birthDate);
+        }
+      },
+    );
+
+    test(
+      'does not request profile completion for a complete profile',
+      () async {
+        when(
+          () => mockSignIn(
+            email: any(named: 'email'),
+            password: any(named: 'password'),
+          ),
+        ).thenAnswer((_) async => const Right<Failure, AppUser>(_kUser));
+        when(() => mockGetUserProfile()).thenAnswer(
+          (_) async => Right<Failure, UserProfile>(
+            UserProfile(
+              firebaseUid: _kUser.uid,
+              email: _kUser.email,
+              username: 'alice',
+              birthDate: DateTime(2000, 1, 2),
+              createdAt: DateTime(2024),
+            ),
+          ),
+        );
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+        );
+
+        await notifier.signIn(email: 'alice@example.com', password: 'pw');
+        await Future<void>.delayed(Duration.zero);
+
+        expect(notifier.state.profileCompletionPending, isFalse);
+      },
+    );
+
+    test(
+      'does not infer incomplete data while profile retrieval is loading',
+      () async {
+        final profileResponse = Completer<Either<Failure, UserProfile>>();
+        when(
+          () => mockSignIn(
+            email: any(named: 'email'),
+            password: any(named: 'password'),
+          ),
+        ).thenAnswer((_) async => const Right<Failure, AppUser>(_kUser));
+        when(
+          () => mockGetUserProfile(),
+        ).thenAnswer((_) => profileResponse.future);
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+        );
+
+        await notifier.signIn(email: 'alice@example.com', password: 'pw');
+        expect(notifier.state.profileCompletionPending, isFalse);
+
+        profileResponse.complete(
+          Right<Failure, UserProfile>(
+            UserProfile(
+              firebaseUid: _kUser.uid,
+              email: _kUser.email,
+              birthDate: DateTime(2000, 1, 2),
+              createdAt: DateTime(2024),
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(notifier.state.profileCompletionPending, isTrue);
+      },
+    );
+
+    test('allows retry after profile retrieval failure', () async {
+      when(
+        () => mockSignIn(
+          email: any(named: 'email'),
+          password: any(named: 'password'),
+        ),
+      ).thenAnswer((_) async => const Right<Failure, AppUser>(_kUser));
+      when(() => mockGetUserProfile()).thenAnswer(
+        (_) async => const Left<Failure, UserProfile>(
+          NetworkFailure(message: 'Offline'),
+        ),
+      );
+
+      final notifier = _makeNotifier(
+        signIn: mockSignIn,
+        signUp: mockSignUp,
+        signOut: mockSignOut,
+        getAuthState: mockGetAuthState,
+        sendEmailVerification: mockSendEmailVerification,
+        sendPasswordReset: mockSendPasswordReset,
+        reloadUser: mockReloadUser,
+        getUserProfile: mockGetUserProfile,
+        updateUserProfile: mockUpdateUserProfile,
+      );
+
+      await notifier.signIn(email: 'alice@example.com', password: 'pw');
+      await Future<void>.delayed(Duration.zero);
+      expect(notifier.state.profileCompletionPending, isFalse);
+      expect(notifier.state.error, 'Offline');
+
+      when(() => mockGetUserProfile()).thenAnswer(
+        (_) async => Right<Failure, UserProfile>(
+          UserProfile(
+            firebaseUid: _kUser.uid,
+            email: _kUser.email,
+            username: 'alice',
+            createdAt: DateTime(2024),
+          ),
+        ),
+      );
+
+      await notifier.retryProfileCompletionCheck();
+
+      expect(notifier.state.profileCompletionPending, isTrue);
+      expect(notifier.state.error, isNull);
+    });
+
+    test(
+      'does not submit completion twice while persistence is pending',
+      () async {
+        final persistence = Completer<Either<Failure, UserProfile>>();
+        when(
+          () => mockUpdateUserProfile(
+            username: any(named: 'username'),
+            birthDate: any(named: 'birthDate'),
+          ),
+        ).thenAnswer((_) => persistence.future);
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+        );
+        notifier.state = const AuthState(
+          user: _kUser,
+          profileCompletionPending: true,
+        );
+        const username = 'alice';
+        final birthDate = DateTime(2000, 1, 2);
+
+        final firstSubmission = notifier.completeProfile(
+          username: username,
+          birthDate: birthDate,
+        );
+        final duplicateSubmission = notifier.completeProfile(
+          username: username,
+          birthDate: birthDate,
+        );
+
+        verify(
+          () => mockUpdateUserProfile(username: username, birthDate: birthDate),
+        ).called(1);
+
+        persistence.complete(
+          Right<Failure, UserProfile>(
+            UserProfile(
+              firebaseUid: 'uid-123',
+              email: 'alice@example.com',
+              username: username,
+              birthDate: DateTime(2000, 1, 2),
+              createdAt: DateTime(2024),
+            ),
+          ),
+        );
+        await Future.wait<void>([firstSubmission, duplicateSubmission]);
+      },
+    );
+
+    test(
+      'preserves unverified-user behavior without fetching a profile',
+      () async {
+        const unverifiedUser = AppUser(
+          uid: 'uid-unverified',
+          email: 'alice@example.com',
+        );
+        when(
+          () => mockSignIn(
+            email: any(named: 'email'),
+            password: any(named: 'password'),
+          ),
+        ).thenAnswer(
+          (_) async => const Right<Failure, AppUser>(unverifiedUser),
+        );
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+        );
+
+        await notifier.signIn(email: 'alice@example.com', password: 'pw');
+
+        expect(notifier.state.user, unverifiedUser);
+        expect(notifier.state.profileCompletionPending, isFalse);
+        verifyNever(() => mockGetUserProfile());
+      },
+    );
+
+    test('clears recovery only after successful profile persistence', () async {
+      final persistedProfile = UserProfile(
+        firebaseUid: _kUser.uid,
+        email: _kUser.email,
+        username: 'alice',
+        birthDate: DateTime(2000, 1, 2),
+        createdAt: DateTime(2024),
+      );
+      when(
+        () => mockUpdateUserProfile(
+          username: any(named: 'username'),
+          birthDate: any(named: 'birthDate'),
+        ),
+      ).thenAnswer((_) async => Right<Failure, UserProfile>(persistedProfile));
+      when(
+        () => mockGetUserProfile(),
+      ).thenAnswer((_) async => Right<Failure, UserProfile>(persistedProfile));
+      final notifier = _makeNotifier(
+        signIn: mockSignIn,
+        signUp: mockSignUp,
+        signOut: mockSignOut,
+        getAuthState: mockGetAuthState,
+        sendEmailVerification: mockSendEmailVerification,
+        sendPasswordReset: mockSendPasswordReset,
+        reloadUser: mockReloadUser,
+        getUserProfile: mockGetUserProfile,
+        updateUserProfile: mockUpdateUserProfile,
+      );
+      notifier.state = const AuthState(
+        user: _kUser,
+        profileCompletionPending: true,
+      );
+
+      await notifier.completeProfile(
+        username: 'alice',
+        birthDate: DateTime(2000, 1, 2),
+      );
+
+      expect(notifier.state.user, _kUser);
+      expect(notifier.state.profileCompletionPending, isFalse);
+      expect(notifier.state.profileCompletionUsername, 'alice');
+      expect(notifier.state.profileCompletionBirthDate, DateTime(2000, 1, 2));
+    });
+
+    test('keeps recovery active after profile persistence fails', () async {
+      when(
+        () => mockUpdateUserProfile(
+          username: any(named: 'username'),
+          birthDate: any(named: 'birthDate'),
+        ),
+      ).thenAnswer(
+        (_) async => const Left<Failure, UserProfile>(
+          NetworkFailure(message: 'Offline'),
+        ),
+      );
+      final notifier = _makeNotifier(
+        signIn: mockSignIn,
+        signUp: mockSignUp,
+        signOut: mockSignOut,
+        getAuthState: mockGetAuthState,
+        sendEmailVerification: mockSendEmailVerification,
+        sendPasswordReset: mockSendPasswordReset,
+        reloadUser: mockReloadUser,
+        getUserProfile: mockGetUserProfile,
+        updateUserProfile: mockUpdateUserProfile,
+      );
+      notifier.state = const AuthState(
+        user: _kUser,
+        profileCompletionPending: true,
+      );
+
+      await notifier.completeProfile(
+        username: 'alice',
+        birthDate: DateTime(2000, 1, 2),
+      );
+
+      expect(notifier.state.user, _kUser);
+      expect(notifier.state.profileCompletionPending, isTrue);
+      expect(notifier.state.error, 'Offline');
+      expect(notifier.state.isLoading, isFalse);
+    });
+
+    test('ignores a stale profile result after an account switch', () async {
+      final authEvents = StreamController<AppUser?>.broadcast();
+      final firstProfile = Completer<Either<Failure, UserProfile>>();
+      const secondUser = AppUser(
+        uid: 'uid-456',
+        email: 'bob@example.com',
+        isEmailVerified: true,
+      );
+      var profileRequests = 0;
+      when(() => mockGetAuthState()).thenAnswer((_) => authEvents.stream);
+      when(() => mockGetUserProfile()).thenAnswer((_) {
+        profileRequests += 1;
+        if (profileRequests == 1) return firstProfile.future;
+        return Future<Either<Failure, UserProfile>>.value(
+          Right<Failure, UserProfile>(
+            UserProfile(
+              firebaseUid: secondUser.uid,
+              email: secondUser.email,
+              username: 'bob',
+              birthDate: DateTime(2000, 1, 2),
+              createdAt: DateTime(2024),
+            ),
+          ),
+        );
+      });
+
+      final notifier = _makeNotifier(
+        signIn: mockSignIn,
+        signUp: mockSignUp,
+        signOut: mockSignOut,
+        getAuthState: mockGetAuthState,
+        sendEmailVerification: mockSendEmailVerification,
+        sendPasswordReset: mockSendPasswordReset,
+        reloadUser: mockReloadUser,
+        getUserProfile: mockGetUserProfile,
+        updateUserProfile: mockUpdateUserProfile,
+      );
+
+      authEvents.add(_kUser);
+      await Future<void>.delayed(Duration.zero);
+      authEvents.add(secondUser);
+      await Future<void>.delayed(Duration.zero);
+      expect(notifier.state.user, secondUser);
+      expect(notifier.state.profileCompletionPending, isFalse);
+
+      firstProfile.complete(
+        Right<Failure, UserProfile>(
+          UserProfile(
+            firebaseUid: _kUser.uid,
+            email: _kUser.email,
+            createdAt: DateTime(2024),
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(notifier.state.user, secondUser);
+      expect(notifier.state.profileCompletionPending, isFalse);
+      expect(notifier.state.profileCompletionUsername, 'bob');
+
+      await authEvents.close();
+    });
+
+    test(
+      'rejects an old A response after an A to B to A session change',
+      () async {
+        final authEvents = StreamController<AppUser?>.broadcast();
+        final firstAProfile = Completer<Either<Failure, UserProfile>>();
+        const userB = AppUser(
+          uid: 'uid-456',
+          email: 'bob@example.com',
+          isEmailVerified: true,
+        );
+        var profileRequests = 0;
+        when(() => mockGetAuthState()).thenAnswer((_) => authEvents.stream);
+        when(() => mockGetUserProfile()).thenAnswer((_) {
+          profileRequests += 1;
+          if (profileRequests == 1) return firstAProfile.future;
+          final profile = profileRequests == 2
+              ? UserProfile(
+                  firebaseUid: userB.uid,
+                  email: userB.email,
+                  username: 'bob',
+                  birthDate: DateTime(2000, 1, 2),
+                  createdAt: DateTime(2024),
+                )
+              : UserProfile(
+                  firebaseUid: _kUser.uid,
+                  email: _kUser.email,
+                  username: 'alice-current',
+                  birthDate: DateTime(2000, 1, 2),
+                  createdAt: DateTime(2024),
+                );
+          return Future<Either<Failure, UserProfile>>.value(
+            Right<Failure, UserProfile>(profile),
+          );
+        });
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+        );
+
+        authEvents.add(_kUser);
+        await Future<void>.delayed(Duration.zero);
+        authEvents.add(userB);
+        await Future<void>.delayed(Duration.zero);
+        authEvents.add(_kUser);
+        await Future<void>.delayed(Duration.zero);
+        expect(notifier.state.authoritativeProfile?.username, 'alice-current');
+
+        firstAProfile.complete(
+          Right<Failure, UserProfile>(
+            UserProfile(
+              firebaseUid: _kUser.uid,
+              email: _kUser.email,
+              createdAt: DateTime(2024),
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(notifier.state.user, _kUser);
+        expect(notifier.state.profileCompletionPending, isFalse);
+        expect(notifier.state.authoritativeProfile?.username, 'alice-current');
+
+        await authEvents.close();
+      },
+    );
+
+    test(
+      'ignores a completion write that finishes in a later A session',
+      () async {
+        final authEvents = StreamController<AppUser?>.broadcast();
+        final completionResponse = Completer<Either<Failure, UserProfile>>();
+        final authRepository = _MockAuthRepository();
+        const userB = AppUser(
+          uid: 'uid-456',
+          email: 'bob@example.com',
+          isEmailVerified: true,
+        );
+        var profileRequests = 0;
+        when(() => mockGetAuthState()).thenAnswer((_) => authEvents.stream);
+        when(() => mockGetUserProfile()).thenAnswer((_) {
+          profileRequests += 1;
+          final profile = switch (profileRequests) {
+            1 => UserProfile(
+              firebaseUid: _kUser.uid,
+              email: _kUser.email,
+              username: 'alice',
+              createdAt: DateTime(2024),
+            ),
+            2 => UserProfile(
+              firebaseUid: userB.uid,
+              email: userB.email,
+              username: 'bob',
+              birthDate: DateTime(2000, 1, 2),
+              createdAt: DateTime(2024),
+            ),
+            _ => UserProfile(
+              firebaseUid: _kUser.uid,
+              email: _kUser.email,
+              username: 'alice-current',
+              birthDate: DateTime(2000, 1, 2),
+              createdAt: DateTime(2024),
+            ),
+          };
+          return Future<Either<Failure, UserProfile>>.value(
+            Right<Failure, UserProfile>(profile),
+          );
+        });
+        when(
+          () => mockUpdateUserProfile(
+            username: any(named: 'username'),
+            birthDate: any(named: 'birthDate'),
+          ),
+        ).thenAnswer((_) => completionResponse.future);
+        when(
+          () => authRepository.updateDisplayName(any()),
+        ).thenAnswer((_) async => const Right<Failure, void>(null));
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+          authRepository: authRepository,
+        );
+
+        authEvents.add(_kUser);
+        await Future<void>.delayed(Duration.zero);
+        final oldSessionCompletion = notifier.completeProfile(
+          username: 'alice-old',
+          birthDate: DateTime(2000, 1, 2),
+        );
+        authEvents.add(userB);
+        await Future<void>.delayed(Duration.zero);
+        authEvents.add(_kUser);
+        await Future<void>.delayed(Duration.zero);
+        expect(notifier.state.authoritativeProfile?.username, 'alice-current');
+
+        completionResponse.complete(
+          Right<Failure, UserProfile>(
+            UserProfile(
+              firebaseUid: _kUser.uid,
+              email: _kUser.email,
+              username: 'alice-old',
+              birthDate: DateTime(2000, 1, 2),
+              createdAt: DateTime(2024),
+            ),
+          ),
+        );
+        await oldSessionCompletion;
+
+        expect(notifier.state.authoritativeProfile?.username, 'alice-current');
+        expect(notifier.state.profileCompletionPending, isFalse);
+        verifyNever(() => authRepository.updateDisplayName(any()));
+        await authEvents.close();
+      },
+    );
+
+    test(
+      'keeps router recovery state tied to the active auth session',
+      () async {
+        final authEvents = StreamController<AppUser?>.broadcast();
+        when(() => mockGetAuthState()).thenAnswer((_) => authEvents.stream);
+        when(() => mockGetUserProfile()).thenAnswer(
+          (_) async => Right<Failure, UserProfile>(
+            UserProfile(
+              firebaseUid: _kUser.uid,
+              email: _kUser.email,
+              createdAt: DateTime(2024),
+            ),
+          ),
+        );
+        when(
+          () => mockSignIn(
+            email: any(named: 'email'),
+            password: any(named: 'password'),
+          ),
+        ).thenAnswer(
+          (_) async => const Left<Failure, AppUser>(
+            ServerFailure(message: 'Invalid credentials'),
+          ),
+        );
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+        );
+
+        authEvents.add(_kUser);
+        await Future<void>.delayed(Duration.zero);
+        expect(routerRefreshNotifier.profileCompletionPending, isTrue);
+        expect(routerRefreshNotifier.profileCompletionUserId, _kUser.uid);
+        expect(
+          resolveAuthRedirect(
+            currentUser: _FakeRouterUser(uid: _kUser.uid),
+            matchedLocation: AppRoutes.profile,
+            profileCompletionPending:
+                routerRefreshNotifier.profileCompletionPending,
+            profileCompletionUserId:
+                routerRefreshNotifier.profileCompletionUserId,
+          ),
+          AppRoutes.register,
+        );
+
+        await notifier.signIn(
+          email: 'bob@example.com',
+          password: 'bad-password',
+        );
+
+        expect(routerRefreshNotifier.profileCompletionPending, isFalse);
+        expect(routerRefreshNotifier.profileCompletionUserId, isNull);
+        expect(
+          resolveAuthRedirect(
+            currentUser: _FakeRouterUser(uid: _kUser.uid),
+            matchedLocation: AppRoutes.profile,
+            profileCompletionPending:
+                routerRefreshNotifier.profileCompletionPending,
+            profileCompletionUserId:
+                routerRefreshNotifier.profileCompletionUserId,
+          ),
+          isNull,
+        );
+
+        authEvents.add(null);
+        await Future<void>.delayed(Duration.zero);
+        expect(routerRefreshNotifier.profileCompletionPending, isFalse);
+        expect(routerRefreshNotifier.profileCompletionUserId, isNull);
+        await authEvents.close();
+      },
+    );
+
+    test(
+      'reloads authoritative profile after persistence outside the widget',
+      () async {
+        final calls = <String>[];
+        final persistedProfile = UserProfile(
+          firebaseUid: _kUser.uid,
+          email: _kUser.email,
+          username: 'alice',
+          birthDate: DateTime(2000, 1, 2),
+          createdAt: DateTime(2024),
+        );
+        when(
+          () => mockUpdateUserProfile(
+            username: any(named: 'username'),
+            birthDate: any(named: 'birthDate'),
+          ),
+        ).thenAnswer((_) async {
+          calls.add('persist');
+          return Right<Failure, UserProfile>(persistedProfile);
+        });
+        when(() => mockGetUserProfile()).thenAnswer((_) async {
+          calls.add('reload');
+          return const Left<Failure, UserProfile>(
+            NetworkFailure(message: 'Offline'),
+          );
+        });
+
+        final notifier = _makeNotifier(
+          signIn: mockSignIn,
+          signUp: mockSignUp,
+          signOut: mockSignOut,
+          getAuthState: mockGetAuthState,
+          sendEmailVerification: mockSendEmailVerification,
+          sendPasswordReset: mockSendPasswordReset,
+          reloadUser: mockReloadUser,
+          getUserProfile: mockGetUserProfile,
+          updateUserProfile: mockUpdateUserProfile,
+        );
+        notifier.state = AuthState(
+          user: _kUser,
+          profileCompletionPending: true,
+          sessionGeneration: notifier.state.sessionGeneration,
+        );
+
+        await notifier.completeProfile(
+          username: 'alice',
+          birthDate: DateTime(2000, 1, 2),
+        );
+
+        expect(calls, ['persist', 'reload']);
+        expect(notifier.state.profileCompletionPending, isFalse);
+        expect(notifier.state.profileRefreshError, 'Offline');
+        expect(notifier.state.authoritativeProfile, persistedProfile);
+        expect(notifier.state.isLoading, isFalse);
+        expect(routerRefreshNotifier.profileCompletionPending, isFalse);
+
+        final refreshedProfile = UserProfile(
+          firebaseUid: _kUser.uid,
+          email: _kUser.email,
+          username: 'alice-refreshed',
+          birthDate: DateTime(2001, 2, 3),
+          createdAt: DateTime(2026),
+        );
+        when(() => mockGetUserProfile()).thenAnswer(
+          (_) async => Right<Failure, UserProfile>(refreshedProfile),
+        );
+
+        await notifier.retryProfileCompletionCheck();
+
+        expect(notifier.state.profileRefreshError, isNull);
+        expect(notifier.state.authoritativeProfile, refreshedProfile);
+        expect(notifier.state.profileCompletionPending, isFalse);
+      },
+    );
   });
 
   // ── signOut ───────────────────────────────────────────────────────────────
@@ -513,9 +1286,7 @@ void main() {
     });
 
     test('stores error message on failure', () async {
-      when(
-        () => mockSendPasswordReset(email: any(named: 'email')),
-      ).thenAnswer(
+      when(() => mockSendPasswordReset(email: any(named: 'email'))).thenAnswer(
         (_) async => const Left<Failure, void>(
           ServerFailure(message: 'auth/too-many-requests'),
         ),
@@ -652,12 +1423,9 @@ void main() {
       when(
         () => mockSendEmailVerification(),
       ).thenAnswer((_) async => const Right<Failure, void>(null));
-      when(
-        () => mockAuthRepo.updateDisplayName(any()),
-      ).thenAnswer(
-        (_) async => const Left<Failure, void>(
-          ServerFailure(message: 'firebase error'),
-        ),
+      when(() => mockAuthRepo.updateDisplayName(any())).thenAnswer(
+        (_) async =>
+            const Left<Failure, void>(ServerFailure(message: 'firebase error')),
       );
 
       final notifier = _makeNotifier(
