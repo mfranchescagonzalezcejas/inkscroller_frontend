@@ -49,6 +49,8 @@ const _authVerifiedRoutes = <String>[AppRoutes.verifyEmail];
 String? resolveAuthRedirect({
   required User? currentUser,
   required String matchedLocation,
+  bool profileCompletionPending = false,
+  String? profileCompletionUserId,
 }) {
   final isLoggedIn = currentUser != null;
   final isVerified = currentUser?.emailVerified ?? false;
@@ -58,6 +60,12 @@ String? resolveAuthRedirect({
       '[ROUTER] resolveRedirect route=$matchedLocation '
       'loggedIn=$isLoggedIn verified=$isVerified',
     );
+  }
+
+  final hasPendingProfileForCurrentUser =
+      profileCompletionPending && currentUser?.uid == profileCompletionUserId;
+  if (isLoggedIn && isVerified && hasPendingProfileForCurrentUser) {
+    return matchedLocation == AppRoutes.register ? null : AppRoutes.register;
   }
 
   // Verified user should not stay on auth or verification screens.
@@ -105,6 +113,8 @@ final GoRouter appRouter = GoRouter(
     return resolveAuthRedirect(
       currentUser: FirebaseAuth.instance.currentUser,
       matchedLocation: state.matchedLocation,
+      profileCompletionPending: routerRefreshNotifier.profileCompletionPending,
+      profileCompletionUserId: routerRefreshNotifier.profileCompletionUserId,
     );
   },
   routes: <RouteBase>[

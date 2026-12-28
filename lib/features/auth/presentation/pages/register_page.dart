@@ -36,6 +36,7 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
   bool _obscureConfirmPassword = true;
   bool _acceptedTerms = false;
   DateTime? _selectedBirthDate;
+  int? _profileCompletionPrefilledSessionGeneration;
 
   @override
   void dispose() {
@@ -71,9 +72,11 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
     );
 
     if (isProfileCompletion) {
-      await ref
-          .read(authProvider.notifier)
-          .completeProfile(username: username, birthDate: birthDate);
+      final authNotifier = ref.read(authProvider.notifier);
+      await authNotifier.completeProfile(
+        username: username,
+        birthDate: birthDate,
+      );
       if (!mounted) return;
 
       final completedAuthState = ref.read(authProvider);
@@ -101,7 +104,8 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
     // When signed in with a complete profile but unverified, the router
     // redirects to /verify-email.
     final postSignUpState = ref.read(authProvider);
-    if (postSignUpState.user != null && !postSignUpState.profileCompletionPending) {
+    if (postSignUpState.user != null &&
+        !postSignUpState.profileCompletionPending) {
       context.go(AppRoutes.home);
     }
   }
@@ -175,6 +179,33 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
     final isActionLocked =
         authState.isLoading || authState.registrationInProgress;
     final isRouteLocked = isActionLocked || isProfileCompletion;
+
+    final profileCompletionUserId = authState.user?.uid;
+    if (isProfileCompletion &&
+        profileCompletionUserId != null &&
+        _profileCompletionPrefilledSessionGeneration !=
+            authState.sessionGeneration) {
+      final sessionGeneration = authState.sessionGeneration;
+      _profileCompletionPrefilledSessionGeneration = sessionGeneration;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final latestAuthState = ref.read(authProvider);
+        if (!latestAuthState.profileCompletionPending ||
+            latestAuthState.user?.uid != profileCompletionUserId ||
+            latestAuthState.sessionGeneration != sessionGeneration) {
+          return;
+        }
+
+        _usernameController.text =
+            latestAuthState.profileCompletionUsername ?? '';
+        _birthDateController.clear();
+        final birthDate = latestAuthState.profileCompletionBirthDate;
+        _selectedBirthDate = birthDate;
+        if (birthDate != null) {
+          _birthDateController.text = _formatDate(birthDate);
+        }
+      });
+    }
 
     ref.listen(authProvider, (previous, next) {
       if (next.error != null && next.error != previous?.error) {
@@ -302,7 +333,7 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
                           _obscurePassword
                               ? Icons.visibility_outlined
                               : Icons.visibility_off_outlined,
-                           color: colors.onSurfaceVariant,
+                          color: colors.onSurfaceVariant,
                           size: 20,
                         ),
                       ),
@@ -338,7 +369,7 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
                           _obscureConfirmPassword
                               ? Icons.visibility_outlined
                               : Icons.visibility_off_outlined,
-                           color: colors.onSurfaceVariant,
+                          color: colors.onSurfaceVariant,
                           size: 20,
                         ),
                       ),
@@ -391,7 +422,8 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
                         onChanged: isActionLocked
                             ? null
                             : (value) => setState(
-                                () => _acceptedTerms = value ?? false),
+                                () => _acceptedTerms = value ?? false,
+                              ),
                         activeColor: colors.primary,
                         checkColor: colors.onPrimary,
                       ),
@@ -418,7 +450,8 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
                       onTap: isActionLocked
                           ? null
                           : () => setState(
-                              () => _acceptedTerms = !_acceptedTerms),
+                              () => _acceptedTerms = !_acceptedTerms,
+                            ),
                     ),
                   ],
 
